@@ -1,0 +1,4 @@
+/target/
+/zabbix_export/
+.env*
+.claude/
