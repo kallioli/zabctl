@@ -364,7 +364,7 @@ pub fn items(c: &Client, a: &ItemsArgs, json: bool) -> Result<()> {
                 .push(who);
         }
         let mut rows: Vec<(String, Vec<String>)> = by.into_iter().collect();
-        rows.sort_by(|x, y| y.1.len().cmp(&x.1.len()));
+        rows.sort_by_key(|x| std::cmp::Reverse(x.1.len()));
         let mut t = Table::new(&["value", "count", "examples"]);
         for (v, w) in rows.iter().take(a.limit) {
             t.push(vec![
