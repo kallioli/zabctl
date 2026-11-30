@@ -20,3 +20,8 @@ ureq = { version = "2.12", default-features = false, features = ["tls", "native-
 [profile.release]
 strip = true
 lto = true
+
+# The profile that 'dist' will build with
+[profile.dist]
+inherits = "release"
+lto = "thin"
