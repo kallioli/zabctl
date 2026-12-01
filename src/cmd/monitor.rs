@@ -29,6 +29,15 @@ pub fn severity(s: &str) -> Result<u8> {
     Ok(n)
 }
 
+/// `forever` (0) or a duration from now.
+fn suppress_until(d: &str) -> Result<i64> {
+    if d == "forever" {
+        Ok(0)
+    } else {
+        Ok(now() + parse_duration(d)?)
+    }
+}
+
 pub fn sev_label(v: &str) -> String {
     v.parse::<usize>()
         .ok()
@@ -54,10 +63,10 @@ pub struct ProblemsArgs {
     #[arg(long)]
     pub group: Option<String>,
     /// Minimum severity: nc, info, warn, avg, high, disaster (or 0 to 5).
-    #[arg(long)]
+    #[arg(long, value_parser = super::valid(severity))]
     pub severity: Option<String>,
     /// Only problems started within this window (30m, 6h, 2d) or after a time.
-    #[arg(long)]
+    #[arg(long, value_parser = super::valid(parse_since))]
     pub since: Option<String>,
     /// Text contained in the problem name.
     #[arg(short, long)]
@@ -87,7 +96,7 @@ pub struct EventsArgs {
     #[arg(long)]
     pub group: Option<String>,
     /// Only events within this window (30m, 6h, 2d) or after a time.
-    #[arg(long)]
+    #[arg(long, value_parser = super::valid(parse_since))]
     pub since: Option<String>,
     #[arg(short = 'n', long, default_value_t = 10)]
     pub limit: usize,
@@ -96,9 +105,13 @@ pub struct EventsArgs {
 #[derive(Args)]
 pub struct ItemsArgs {
     /// Host name. Omit it to search all monitored hosts (then --search is required).
+    #[arg(value_name = "HOST")]
+    pub host_pos: Option<String>,
+    /// Host name, same as the positional argument (as in `problems` and `events`).
+    #[arg(long, conflicts_with = "host_pos")]
     pub host: Option<String>,
     /// Items of a template instead of a host.
-    #[arg(long, conflicts_with = "host")]
+    #[arg(long, conflicts_with_all = ["host", "host_pos"])]
     pub template: Option<String>,
     /// Search in item name and key; plain text means "contains", `*` makes it a whole-value pattern.
     #[arg(short, long)]
@@ -115,7 +128,7 @@ pub struct HistoryArgs {
     /// Item ID, or HOST:KEY (for example 'web01:system.cpu.load[all,avg1]').
     pub item: String,
     /// Window start: 30m, 6h, 2d, a Unix timestamp, or YYYY-MM-DDTHH:MMZ.
-    #[arg(long, default_value = "1h")]
+    #[arg(long, default_value = "1h", value_parser = super::valid(parse_since))]
     pub since: String,
     /// Print count, min, avg, max, first, last instead of the values.
     #[arg(long)]
@@ -142,10 +155,10 @@ pub struct AckArgs {
     #[arg(long)]
     pub close: bool,
     /// New severity: nc, info, warn, avg, high, disaster.
-    #[arg(long)]
+    #[arg(long, value_parser = super::valid(severity))]
     pub severity: Option<String>,
     /// Suppress for a duration (2h, 1d) or `forever`.
-    #[arg(long, conflicts_with = "unsuppress")]
+    #[arg(long, conflicts_with = "unsuppress", value_parser = super::valid(suppress_until))]
     pub suppress: Option<String>,
     #[arg(long)]
     pub unsuppress: bool,
@@ -326,8 +339,9 @@ pub fn items(c: &Client, a: &ItemsArgs, json: bool) -> Result<()> {
         "sortfield": "name",
         "limit": a.limit,
     });
-    let all_hosts = a.host.is_none() && a.template.is_none();
-    if let Some(h) = &a.host {
+    let host = a.host.as_ref().or(a.host_pos.as_ref());
+    let all_hosts = host.is_none() && a.template.is_none();
+    if let Some(h) = host {
         p["hostids"] = json!([resolve_one(c, &HOST, h)?.id]);
         p["filter"] = json!({"status": 0});
     } else if let Some(tp) = &a.template {
@@ -601,11 +615,7 @@ pub fn ack(c: &Client, a: &AckArgs) -> Result<()> {
     }
     if let Some(d) = &a.suppress {
         action |= 32;
-        p["suppress_until"] = json!(if d == "forever" {
-            0
-        } else {
-            now() + parse_duration(d)?
-        });
+        p["suppress_until"] = json!(suppress_until(d)?);
     }
     if a.unsuppress {
         action |= 64;

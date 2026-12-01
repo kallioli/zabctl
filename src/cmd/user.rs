@@ -20,7 +20,7 @@ pub enum UserCommand {
         #[arg(long)]
         role: Option<String>,
         /// Sort by name, id or role.
-        #[arg(long, default_value = "name")]
+        #[arg(long, default_value = "name", value_parser = ["name", "id", "role"])]
         sort: String,
         #[arg(short = 'n', long, default_value_t = 50)]
         limit: usize,
@@ -86,7 +86,7 @@ pub enum UserCommand {
         #[arg(long)]
         current_password: Option<String>,
         /// on or off.
-        #[arg(long)]
+        #[arg(long, value_parser = super::valid(super::on_off))]
         autologin: Option<String>,
         #[arg(long)]
         autologout: Option<String>,
@@ -105,7 +105,7 @@ pub enum UserGroupCommand {
     List {
         pattern: Option<String>,
         /// Sort by name, id or users.
-        #[arg(long, default_value = "name")]
+        #[arg(long, default_value = "name", value_parser = ["name", "id", "users"])]
         sort: String,
         #[arg(short = 'n', long, default_value_t = 50)]
         limit: usize,
@@ -116,7 +116,7 @@ pub enum UserGroupCommand {
     Create {
         group: String,
         /// Frontend access: default, internal, ldap, disable.
-        #[arg(long, default_value = "default")]
+        #[arg(long, default_value = "default", value_parser = super::valid(gui_code))]
         gui: String,
         #[arg(long)]
         disabled: bool,
@@ -139,12 +139,24 @@ pub enum UserGroupCommand {
         #[arg(long)]
         templategroup: Option<String>,
         /// ro, rw, deny, or none to remove the right.
-        #[arg(long)]
+        #[arg(long, value_parser = super::valid(permission))]
         permission: String,
         /// Show what would change, write nothing.
         #[arg(long)]
         dry_run: bool,
     },
+}
+
+fn gui_code(v: &str) -> Result<u8> {
+    match v {
+        "default" | "0" => Ok(0),
+        "internal" | "1" => Ok(1),
+        "ldap" | "2" => Ok(2),
+        "disable" | "disabled" | "3" => Ok(3),
+        _ => Err(Error::Config(
+            "--gui must be default, internal, ldap or disable".into(),
+        )),
+    }
 }
 
 fn role_id(c: &Client, r: &str) -> Result<String> {
@@ -185,9 +197,15 @@ pub fn user(c: &Client, cmd: &UserCommand, json: bool) -> Result<()> {
             sort,
             limit,
         } => {
+            // Zabbix 8.0 user.get sorts only by userid or username: sort by role here, which
+            // needs every user before the limit applies.
+            let by_role = sort == "role";
             let mut p = json!({"output": ["userid", "username", "name", "surname", "roleid"],
-                               "selectRole": ["name"], "selectUsrgrps": ["name"], "limit": limit,
-                               "sortfield": match sort.as_str() { "id" => "userid", "role" => "roleid", _ => "username" }});
+                               "selectRole": ["name"], "selectUsrgrps": ["name"],
+                               "sortfield": if sort == "id" { "userid" } else { "username" }});
+            if !by_role {
+                p["limit"] = json!(limit);
+            }
             if let Some(pat) = pattern {
                 p["search"] = json!({"username": pat});
                 p["searchWildcardsEnabled"] = json!(pat.contains('*'));
@@ -196,20 +214,30 @@ pub fn user(c: &Client, cmd: &UserCommand, json: bool) -> Result<()> {
                 p["filter"] = json!({"roleid": role_id(c, r)?});
             }
             let r = c.call("user.get", p)?;
+            let role_name = |u: &Value| s(u.get("role").unwrap_or(&Value::Null), "name");
+            let mut list: Vec<&Value> = arr(&r).iter().collect();
+            if by_role {
+                list.sort_by_cached_key(|u| role_name(u).to_lowercase());
+            }
+            let total = list.len();
             let mut t = Table::new(&["userid", "username", "fullname", "role", "groups"]);
-            for u in arr(&r) {
+            for u in list.into_iter().take(*limit) {
                 t.push(vec![
                     s(u, "userid"),
                     s(u, "username"),
                     format!("{} {}", s(u, "name"), s(u, "surname"))
                         .trim()
                         .to_string(),
-                    s(u.get("role").unwrap_or(&Value::Null), "name"),
+                    role_name(u),
                     names_of(u, "usrgrps", "name"),
                 ]);
             }
             t.print(json);
-            warn_truncated(arr(&r).len(), *limit);
+            if by_role {
+                warn_truncated(total.min(*limit), if total > *limit { *limit } else { 0 });
+            } else {
+                warn_truncated(total, *limit);
+            }
             Ok(())
         }
         UserCommand::Show { user: name } => {
@@ -576,17 +604,7 @@ pub fn usergroup(c: &Client, cmd: &UserGroupCommand, json: bool) -> Result<()> {
             gui,
             disabled,
         } => {
-            let gui_code = match gui.as_str() {
-                "default" | "0" => 0,
-                "internal" | "1" => 1,
-                "ldap" | "2" => 2,
-                "disable" | "disabled" | "3" => 3,
-                _ => {
-                    return Err(Error::Config(
-                        "--gui must be default, internal, ldap or disable".into(),
-                    ))
-                }
-            };
+            let gui_code = gui_code(gui)?;
             let r = c.call(
                 "usergroup.create",
                 json!({"name": group, "gui_access": gui_code, "users_status": if *disabled { 1 } else { 0 }}),

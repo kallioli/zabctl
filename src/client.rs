@@ -27,6 +27,15 @@ impl Error {
     }
 }
 
+impl Error {
+    /// The message without its category prefix.
+    pub fn detail(&self) -> &str {
+        match self {
+            Error::Api(m) | Error::Config(m) | Error::Http(m) | Error::NotFound(m) => m,
+        }
+    }
+}
+
 impl fmt::Display for Error {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
         match self {
@@ -45,6 +54,7 @@ pub struct Client {
     token: Option<String>,
     token_var: String,
     agent: ureq::Agent,
+    version: std::cell::OnceCell<(u32, u32)>,
 }
 
 /// Names of the environment variables for an optional instance name.
@@ -96,6 +106,7 @@ impl Client {
             token,
             token_var,
             agent,
+            version: std::cell::OnceCell::new(),
         })
     }
 
@@ -103,6 +114,21 @@ impl Client {
     pub fn host(&self) -> &str {
         let rest = self.url.split("://").nth(1).unwrap_or(&self.url);
         rest.split('/').next().unwrap_or(rest)
+    }
+
+    /// API (major, minor), asked once per run.
+    pub fn api_version(&self) -> Result<(u32, u32)> {
+        if let Some(v) = self.version.get() {
+            return Ok(*v);
+        }
+        let r = self.call("apiinfo.version", json!([]))?;
+        let mut it = r
+            .as_str()
+            .unwrap_or("")
+            .split('.')
+            .map(|n| n.parse::<u32>().unwrap_or(0));
+        let v = (it.next().unwrap_or(0), it.next().unwrap_or(0));
+        Ok(*self.version.get_or_init(|| v))
     }
 
     pub fn call(&self, method: &str, params: Value) -> Result<Value> {

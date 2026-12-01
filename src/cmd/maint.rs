@@ -43,10 +43,10 @@ pub enum MaintCommand {
         #[arg(long)]
         group: Option<String>,
         /// Length: 30m, 2h, 1d.
-        #[arg(long)]
+        #[arg(long, value_parser = super::valid(parse_duration))]
         duration: String,
         /// now, +30m, Unix timestamp, or YYYY-MM-DDTHH:MMZ (UTC).
-        #[arg(long, default_value = "now")]
+        #[arg(long, default_value = "now", value_parser = super::valid(parse_start))]
         start: String,
         /// Stop data collection during the maintenance.
         #[arg(long)]

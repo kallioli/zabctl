@@ -205,11 +205,7 @@ fn set_monitoring(
     ) {
         return Ok(());
     }
-    let mut p = json!({"hosts": id_objs("hostid", &ms)});
-    if let (Some(pm), Some(em)) = (p.as_object_mut(), extra.as_object()) {
-        pm.extend(em.clone());
-    }
-    c.call("host.massupdate", p)?;
+    super::hosts_update(c, &ms, &extra)?;
     ok(&[
         ("group", g.name),
         ("hosts", ms.len().to_string()),
