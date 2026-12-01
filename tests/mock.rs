@@ -554,3 +554,295 @@ fn template_link_to_a_whole_group() {
     assert_eq!(out, "ok\tlinked=T\thosts=web01,web02\n");
     assert_eq!(params(&log, "host.get")["groupids"], json!(["7"]));
 }
+
+#[test]
+fn media_list_sorts_by_name_client_side_and_honours_limit() {
+    // Zabbix 8.0 rejects mediatype.get with sortfield "name" (only "mediatypeid" is valid).
+    let (url, log) = serve(HashMap::from([(
+        "mediatype.get",
+        json!([
+            {"mediatypeid": "1", "name": "Slack", "type": "4", "status": "0"},
+            {"mediatypeid": "2", "name": "Email", "type": "0", "status": "1"},
+            {"mediatypeid": "3", "name": "msteams", "type": "4", "status": "0"},
+        ]),
+    )]));
+    let (code, out, err) = zabctl(&url, &["media", "list"]);
+    assert_eq!(code, 0, "{err}");
+    assert_eq!(
+        out,
+        "id\tname\ttype\tstatus\n2\tEmail\temail\tdisabled\n3\tmsteams\twebhook\tenabled\n1\tSlack\twebhook\tenabled\n"
+    );
+    let p = params(&log, "mediatype.get");
+    assert!(p.get("sortfield").is_none(), "{p}");
+    assert!(
+        p.get("limit").is_none(),
+        "sort happens client side, fetch all: {p}"
+    );
+
+    let (code, out, err) = zabctl(&url, &["media", "list", "-n", "2"]);
+    assert_eq!(code, 0, "{err}");
+    assert_eq!(out.lines().count(), 3, "{out}");
+    assert!(out.ends_with("3\tmsteams\twebhook\tenabled\n"), "{out}");
+    assert!(err.contains("limited to 2 rows"), "{err}");
+}
+
+#[test]
+fn items_accepts_host_as_option_or_positional() {
+    let (url, log) = serve(HashMap::from([
+        (
+            "host.get",
+            json!([{"hostid": "10084", "host": "web01", "name": "web01"}]),
+        ),
+        ("item.get", json!([])),
+    ]));
+    for args in [&["items", "--host", "web01"][..], &["items", "web01"][..]] {
+        let (code, _, err) = zabctl(&url, args);
+        assert_eq!(code, 0, "{args:?}: {err}");
+    }
+    let calls: Vec<Value> = log
+        .lock()
+        .unwrap()
+        .iter()
+        .filter(|(m, _, _)| m == "item.get")
+        .map(|(_, p, _)| p.clone())
+        .collect();
+    assert_eq!(calls.len(), 2);
+    for p in calls {
+        assert_eq!(p["hostids"], json!(["10084"]));
+    }
+    let (code, _, _) = zabctl(&url, &["items", "web01", "--host", "web02"]);
+    assert_eq!(
+        code, 2,
+        "positional host and --host together must be rejected"
+    );
+}
+
+#[test]
+fn user_list_sort_role_is_done_client_side() {
+    // Zabbix 8.0 user.get only accepts sortfield "userid" or "username".
+    let (url, log) = serve(HashMap::from([(
+        "user.get",
+        json!([
+            {"userid": "1", "username": "admin", "role": {"name": "Super admin role"}, "usrgrps": []},
+            {"userid": "2", "username": "bob", "role": {"name": "Guest role"}, "usrgrps": []},
+            {"userid": "3", "username": "carol", "role": {"name": "Admin role"}, "usrgrps": []},
+        ]),
+    )]));
+    let (code, out, err) = zabctl(&url, &["user", "list", "--sort", "role", "-n", "2"]);
+    assert_eq!(code, 0, "{err}");
+    let users: Vec<&str> = out
+        .lines()
+        .skip(1)
+        .map(|l| l.split('\t').nth(1).unwrap())
+        .collect();
+    assert_eq!(users, ["carol", "bob"]);
+    assert!(err.contains("limited to 2 rows"), "{err}");
+    let p = params(&log, "user.get");
+    assert_eq!(p["sortfield"], "username");
+    assert!(p.get("limit").is_none(), "role sort needs every user: {p}");
+}
+
+fn calls(log: &Log, method: &str) -> Vec<Value> {
+    log.lock()
+        .unwrap()
+        .iter()
+        .filter(|(m, _, _)| m == method)
+        .map(|(_, p, _)| p.clone())
+        .collect()
+}
+
+#[test]
+fn host_writes_use_host_update_array_not_massupdate() {
+    // Zabbix 8.0 removed host.massupdate; host.update with an array works from 6.4 on.
+    let (url, log) = serve(HashMap::from([
+        (
+            "host.get",
+            json!([{"hostid": "1", "host": "a", "name": "a"}, {"hostid": "2", "host": "b", "name": "b"}]),
+        ),
+        ("proxy.get", json!([{"proxyid": "9", "name": "px"}])),
+        ("host.update", json!({"hostids": ["1", "2"]})),
+    ]));
+    for args in [
+        &["host", "monitor", "a,b", "off"][..],
+        &["host", "set-proxy", "a,b", "px"][..],
+        &["host", "clear-proxy", "a,b"][..],
+    ] {
+        let (code, _, err) = zabctl(&url, args);
+        assert_eq!(code, 0, "{args:?}: {err}");
+    }
+    assert!(methods(&log).iter().all(|m| !m.ends_with("massupdate")));
+    let u = calls(&log, "host.update");
+    assert_eq!(
+        u[0],
+        json!([{"hostid": "1", "status": 1}, {"hostid": "2", "status": 1}])
+    );
+    assert_eq!(
+        u[1],
+        json!([{"hostid": "1", "monitored_by": 1, "proxyid": "9"}, {"hostid": "2", "monitored_by": 1, "proxyid": "9"}])
+    );
+    assert_eq!(
+        u[2],
+        json!([{"hostid": "1", "monitored_by": 0}, {"hostid": "2", "monitored_by": 0}])
+    );
+}
+
+#[test]
+fn iface_writes_go_through_host_update_on_8_0() {
+    // Zabbix 8.0 removed hostinterface.create/update/delete.
+    let (url, log) = serve(HashMap::from([
+        ("apiinfo.version", json!("8.0.0")),
+        (
+            "host.get",
+            json!([{"hostid": "10", "host": "h", "name": "h"}]),
+        ),
+        (
+            "hostinterface.get",
+            json!([
+                {"interfaceid": "1", "hostid": "10", "type": "1", "main": "1"},
+                {"interfaceid": "2", "hostid": "10", "type": "2", "main": "1"},
+                {"interfaceid": "3", "hostid": "10", "type": "2", "main": "0"},
+            ]),
+        ),
+        ("host.update", json!({"hostids": ["10"]})),
+    ]));
+    let (code, _, err) = zabctl(
+        &url,
+        &["iface", "update", "3", "--port", "1161", "--default"],
+    );
+    assert_eq!(code, 0, "{err}");
+    let (code, _, err) = zabctl(&url, &["iface", "delete", "1"]);
+    assert_eq!(code, 0, "{err}");
+    let (code, _, err) = zabctl(
+        &url,
+        &[
+            "iface",
+            "create",
+            "h",
+            "--type",
+            "agent",
+            "--ip",
+            "192.0.2.9",
+        ],
+    );
+    assert_eq!(code, 0, "{err}");
+    assert!(methods(&log)
+        .iter()
+        .all(|m| !m.starts_with("hostinterface.") || m == "hostinterface.get"));
+    let u = calls(&log, "host.update");
+    // update: the old default SNMP interface is demoted in the same call
+    assert_eq!(
+        u[0],
+        json!({"hostid": "10", "interfaces": [
+            {"interfaceid": "1"}, {"interfaceid": "2", "main": 0}, {"interfaceid": "3", "port": "1161", "main": 1}
+        ]})
+    );
+    // delete: every other interface is kept by id
+    assert_eq!(
+        u[1],
+        json!({"hostid": "10", "interfaces": [{"interfaceid": "2"}, {"interfaceid": "3"}]})
+    );
+    // create: existing kept by id, new one added as secondary (an agent default exists)
+    assert_eq!(
+        u[2],
+        json!({"hostid": "10", "interfaces": [
+            {"interfaceid": "1"}, {"interfaceid": "2"}, {"interfaceid": "3"},
+            {"type": 1, "main": 0, "useip": 1, "ip": "192.0.2.9", "dns": "", "port": "10050"}
+        ]})
+    );
+}
+
+#[test]
+fn iface_writes_keep_hostinterface_methods_before_8_0() {
+    let (url, log) = serve(HashMap::from([
+        ("apiinfo.version", json!("7.4.16")),
+        ("hostinterface.update", json!({"interfaceids": ["3"]})),
+    ]));
+    let (code, _, err) = zabctl(&url, &["iface", "update", "3", "--port", "1161"]);
+    assert_eq!(code, 0, "{err}");
+    assert_eq!(
+        calls(&log, "hostinterface.update")[0],
+        json!({"interfaceid": "3", "port": "1161"})
+    );
+}
+
+#[test]
+fn closed_stdout_is_not_a_panic() {
+    // `zabctl ... | head -1` must not panic when head closes the pipe.
+    let rows: Vec<Value> = (0..20000)
+        .map(|i| json!({"templateid": i.to_string()}))
+        .collect();
+    let (url, _) = serve(HashMap::from([("template.get", Value::Array(rows))]));
+    let mut child = Command::new(env!("CARGO_BIN_EXE_zabctl"))
+        .args(["call", "--no-limit", "template.get", "{}"])
+        .env_remove("ZABCTL_INSTANCE")
+        .env("ZABBIX_URL", &url)
+        .env("ZABBIX_API_TOKEN", "secret-token-123")
+        .stdout(std::process::Stdio::piped())
+        .stderr(std::process::Stdio::piped())
+        .spawn()
+        .unwrap();
+    let mut first = String::new();
+    BufReader::new(child.stdout.take().unwrap())
+        .read_line(&mut first)
+        .unwrap();
+    assert!(first.starts_with("{\"templateid\""), "{first}");
+    let out = child.wait_with_output().unwrap();
+    let err = String::from_utf8_lossy(&out.stderr);
+    assert!(!err.contains("panicked"), "{err}");
+    assert_eq!(out.status.code(), Some(0), "{err}");
+}
+
+#[test]
+fn bad_option_values_are_usage_errors_before_any_call() {
+    let (url, log) = serve(HashMap::new());
+    let cases: [&[&str]; 14] = [
+        &["problems", "--severity", "foo"],
+        &["problems", "--since", "soon"],
+        &["events", "--since", "x"],
+        &["history", "1", "--since", "x"],
+        &["ack", "1", "--suppress", "later"],
+        &["hosts", "--status", "maybe"],
+        &["hosts", "--active", "yes"],
+        &["host", "monitor", "h", "maybe"],
+        &["iface", "create", "h", "--type", "ssh", "--ip", "192.0.2.1"],
+        &["iface", "update", "1", "--snmp-version", "4"],
+        &["maint", "create", "m", "--host", "h", "--duration", "long"],
+        &[
+            "usergroup",
+            "grant",
+            "g",
+            "--hostgroup",
+            "x",
+            "--permission",
+            "all",
+        ],
+        &["user", "list", "--sort", "age"],
+        &["export", "--type", "dashboards_x"],
+    ];
+    for args in cases {
+        let (code, _, err) = zabctl(&url, args);
+        assert_eq!(code, 2, "{args:?}: {err}");
+        assert!(err.contains("invalid value"), "{args:?}: {err}");
+    }
+    let (_, _, err) = zabctl(&url, &["problems", "--severity", "foo"]);
+    assert!(err.contains("unknown severity 'foo'"), "{err}");
+    assert!(
+        log.lock().unwrap().is_empty(),
+        "no API call on a usage error"
+    );
+}
+
+#[test]
+fn media_type_labels() {
+    let (url, _) = serve(HashMap::from([(
+        "mediatype.get",
+        json!([
+            {"mediatypeid": "1", "name": "A", "type": "5", "status": "0"},
+            {"mediatypeid": "2", "name": "B", "type": "9", "status": "0"},
+        ]),
+    )]));
+    let (code, out, err) = zabctl(&url, &["media", "list"]);
+    assert_eq!(code, 0, "{err}");
+    assert!(out.contains("1\tA\tpush\tenabled"), "{out}");
+    assert!(out.contains("2\tB\ttype 9\tenabled"), "{out}");
+}

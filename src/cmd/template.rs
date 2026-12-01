@@ -170,6 +170,7 @@ pub fn run(c: &Client, cmd: &TemplateCommand, json: bool) -> Result<()> {
             limit,
         } => {
             let a = super::monitor::ItemsArgs {
+                host_pos: None,
                 host: None,
                 template: Some(template.clone()),
                 search: search.clone(),

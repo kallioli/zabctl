@@ -1,8 +1,9 @@
 //! Hosts, their interfaces, inventory and proxy assignment.
 
 use super::{
-    arr, dry, field, id_objs, ids, names, names_of, ok, on_off, resolve, resolve_list, resolve_one,
-    s, secret_value, split_opt, HOST, HOSTGROUP, PROXY, PROXYGROUP,
+    arr, dry, field, hosts_update, id_objs, ids, names, names_of, ok, on_off, resolve,
+    resolve_list, resolve_one, s, secret_value, split_opt, valid, HOST, HOSTGROUP, PROXY,
+    PROXYGROUP,
 };
 use crate::client::{Client, Error, Result};
 use crate::output::{clean, print_kv, warn_truncated, Table};
@@ -17,13 +18,13 @@ pub struct ListArgs {
     #[arg(long)]
     pub group: Option<String>,
     /// Monitoring status: on or off.
-    #[arg(long)]
+    #[arg(long, value_parser = valid(on_off))]
     pub status: Option<String>,
     /// Maintenance status: on or off.
-    #[arg(long)]
+    #[arg(long, value_parser = valid(on_off))]
     pub maintenance: Option<String>,
     /// Active agent availability: ok, down, unknown.
-    #[arg(long)]
+    #[arg(long, value_parser = valid(active_code))]
     pub active: Option<String>,
     #[arg(short = 'n', long, default_value_t = 50)]
     pub limit: usize,
@@ -90,6 +91,7 @@ pub enum HostCommand {
         /// Host name(s), comma-separated.
         hosts: String,
         /// on or off.
+        #[arg(value_parser = valid(on_off))]
         status: String,
     },
     /// Non-empty inventory fields.
@@ -135,7 +137,7 @@ pub struct IfaceOpts {
     #[arg(long)]
     pub dns: Option<String>,
     /// Which address to connect to when both are set: ip or dns.
-    #[arg(long)]
+    #[arg(long, value_parser = valid(connection_code))]
     pub connection: Option<String>,
     #[arg(long)]
     pub port: Option<String>,
@@ -143,7 +145,7 @@ pub struct IfaceOpts {
     #[arg(long)]
     pub default: bool,
     /// SNMP version: 1, 2 or 3.
-    #[arg(long)]
+    #[arg(long, value_parser = clap::value_parser!(u8).range(1..=3))]
     pub snmp_version: Option<u8>,
     /// SNMP v1/v2 community: value, `-` (stdin) or env:VAR.
     #[arg(long)]
@@ -158,16 +160,16 @@ pub struct IfaceOpts {
     #[arg(long)]
     pub snmp_context_name: Option<String>,
     /// noauthnopriv, authnopriv, authpriv.
-    #[arg(long)]
+    #[arg(long, value_parser = valid(security_level))]
     pub snmp_security_level: Option<String>,
     /// md5, sha1, sha224, sha256, sha384, sha512.
-    #[arg(long)]
+    #[arg(long, value_parser = valid(auth_protocol))]
     pub snmp_auth_protocol: Option<String>,
     /// Value, `-` (stdin) or env:VAR.
     #[arg(long)]
     pub snmp_auth_passphrase: Option<String>,
     /// des, aes128, aes192, aes256, aes192c, aes256c.
-    #[arg(long)]
+    #[arg(long, value_parser = valid(priv_protocol))]
     pub snmp_priv_protocol: Option<String>,
     /// Value, `-` (stdin) or env:VAR.
     #[arg(long)]
@@ -182,7 +184,7 @@ pub enum IfaceCommand {
     Create {
         host: String,
         /// agent, snmp, ipmi, jmx.
-        #[arg(long = "type", default_value = "agent")]
+        #[arg(long = "type", default_value = "agent", value_parser = valid(type_code))]
         kind: String,
         #[command(flatten)]
         opts: IfaceOpts,
@@ -257,13 +259,7 @@ pub fn list(c: &Client, a: &ListArgs, json: bool) -> Result<()> {
         );
     }
     if let Some(av) = &a.active {
-        let v = match av.as_str() {
-            "ok" | "1" => 1,
-            "down" | "2" => 2,
-            "unknown" | "0" => 0,
-            _ => return Err(Error::Config("--active must be ok, down or unknown".into())),
-        };
-        filter.insert("active_available".into(), json!(v));
+        filter.insert("active_available".into(), json!(active_code(av)?));
     }
     if !filter.is_empty() {
         p["filter"] = Value::Object(filter);
@@ -421,15 +417,6 @@ fn looks_like_ip(v: &str) -> bool {
     v.parse::<std::net::IpAddr>().is_ok()
 }
 
-fn hosts_update(c: &Client, hosts: &[super::Obj], extra: Value) -> Result<()> {
-    let mut p = json!({"hosts": id_objs("hostid", hosts)});
-    if let (Some(pm), Some(em)) = (p.as_object_mut(), extra.as_object()) {
-        pm.extend(em.clone());
-    }
-    c.call("host.massupdate", p)?;
-    Ok(())
-}
-
 pub fn run(c: &Client, cmd: &HostCommand, json: bool) -> Result<()> {
     match cmd {
         HostCommand::List(a) => list(c, a, json),
@@ -528,7 +515,7 @@ pub fn run(c: &Client, cmd: &HostCommand, json: bool) -> Result<()> {
         HostCommand::Monitor { hosts, status } => {
             let on = on_off(status)?;
             let hs = resolve_list(c, &HOST, hosts)?;
-            hosts_update(c, &hs, json!({"status": if on { 0 } else { 1 }}))?;
+            hosts_update(c, &hs, &json!({"status": if on { 0 } else { 1 }}))?;
             ok(&[
                 ("hosts", names(&hs)),
                 ("status", if on { "on" } else { "off" }.into()),
@@ -593,7 +580,7 @@ pub fn run(c: &Client, cmd: &HostCommand, json: bool) -> Result<()> {
             ) {
                 return Ok(());
             }
-            hosts_update(c, &hs, json!({"monitored_by": 1, "proxyid": px.id}))?;
+            hosts_update(c, &hs, &json!({"monitored_by": 1, "proxyid": px.id}))?;
             ok(&[("hosts", names(&hs)), ("proxy", px.name)]);
             Ok(())
         }
@@ -610,7 +597,7 @@ pub fn run(c: &Client, cmd: &HostCommand, json: bool) -> Result<()> {
             ) {
                 return Ok(());
             }
-            hosts_update(c, &hs, json!({"monitored_by": 2, "proxy_groupid": pg.id}))?;
+            hosts_update(c, &hs, &json!({"monitored_by": 2, "proxy_groupid": pg.id}))?;
             ok(&[("hosts", names(&hs)), ("proxy_group", pg.name)]);
             Ok(())
         }
@@ -619,11 +606,59 @@ pub fn run(c: &Client, cmd: &HostCommand, json: bool) -> Result<()> {
             if dry(*dry_run, &format!("hosts {} -> server", names(&hs))) {
                 return Ok(());
             }
-            hosts_update(c, &hs, json!({"monitored_by": 0}))?;
+            hosts_update(c, &hs, &json!({"monitored_by": 0}))?;
             ok(&[("hosts", names(&hs)), ("monitored_by", "server".into())]);
             Ok(())
         }
     }
+}
+
+fn active_code(v: &str) -> Result<u8> {
+    match v {
+        "ok" | "1" => Ok(1),
+        "down" | "2" => Ok(2),
+        "unknown" | "0" => Ok(0),
+        _ => Err(Error::Config("--active must be ok, down or unknown".into())),
+    }
+}
+
+/// `useip`: 1 for ip, 0 for dns.
+fn connection_code(v: &str) -> Result<u8> {
+    match v {
+        "ip" | "1" => Ok(1),
+        "dns" | "0" => Ok(0),
+        _ => Err(Error::Config("--connection must be ip or dns".into())),
+    }
+}
+
+fn security_level(v: &str) -> Result<u8> {
+    let t = [("noauthnopriv", 0), ("authnopriv", 1), ("authpriv", 2)];
+    code(v, &t, "security level")
+}
+
+fn auth_protocol(v: &str) -> Result<u8> {
+    let t = [
+        ("md5", 0),
+        ("sha1", 1),
+        ("sha224", 2),
+        ("sha256", 3),
+        ("sha384", 4),
+        ("sha512", 5),
+    ];
+    code(v, &t, "auth protocol")
+}
+
+fn priv_protocol(v: &str) -> Result<u8> {
+    let t = [
+        ("des", 0),
+        ("aes", 1),
+        ("aes128", 1),
+        ("aes192", 2),
+        ("aes256", 3),
+        ("aes192c", 4),
+        ("aes256c", 5),
+    ];
+    code(v, &t, "priv protocol")
 }
 
 fn type_code(t: &str) -> Result<u8> {
@@ -682,37 +717,16 @@ fn snmp_details(o: &IfaceOpts) -> Result<Option<Value>> {
         d.insert("contextname".into(), json!(v));
     }
     if let Some(v) = &o.snmp_security_level {
-        let lv = [("noauthnopriv", 0), ("authnopriv", 1), ("authpriv", 2)];
-        d.insert(
-            "securitylevel".into(),
-            json!(code(v, &lv, "security level")?),
-        );
+        d.insert("securitylevel".into(), json!(security_level(v)?));
     }
     if let Some(v) = &o.snmp_auth_protocol {
-        let t = [
-            ("md5", 0),
-            ("sha1", 1),
-            ("sha224", 2),
-            ("sha256", 3),
-            ("sha384", 4),
-            ("sha512", 5),
-        ];
-        d.insert("authprotocol".into(), json!(code(v, &t, "auth protocol")?));
+        d.insert("authprotocol".into(), json!(auth_protocol(v)?));
     }
     if let Some(v) = &o.snmp_auth_passphrase {
         d.insert("authpassphrase".into(), json!(secret_value(v)?));
     }
     if let Some(v) = &o.snmp_priv_protocol {
-        let t = [
-            ("des", 0),
-            ("aes", 1),
-            ("aes128", 1),
-            ("aes192", 2),
-            ("aes256", 3),
-            ("aes192c", 4),
-            ("aes256c", 5),
-        ];
-        d.insert("privprotocol".into(), json!(code(v, &t, "priv protocol")?));
+        d.insert("privprotocol".into(), json!(priv_protocol(v)?));
     }
     if let Some(v) = &o.snmp_priv_passphrase {
         d.insert("privpassphrase".into(), json!(secret_value(v)?));
@@ -732,11 +746,7 @@ fn address(o: &IfaceOpts, p: &mut Value) -> Result<()> {
         p["dns"] = json!(dns);
     }
     let useip = match (&o.connection, &o.ip, &o.dns) {
-        (Some(cn), _, _) => match cn.as_str() {
-            "ip" | "1" => Some(1),
-            "dns" | "0" => Some(0),
-            _ => return Err(Error::Config("--connection must be ip or dns".into())),
-        },
+        (Some(cn), _, _) => Some(connection_code(cn)?),
         (None, Some(_), Some(_)) => {
             return Err(Error::Config(
                 "both --ip and --dns given: add --connection ip|dns".into(),
@@ -789,14 +799,12 @@ pub fn iface(c: &Client, cmd: &IfaceCommand, json: bool) -> Result<()> {
             if opts.ip.is_none() && opts.dns.is_none() {
                 return Err(Error::Config("give --ip or --dns".into()));
             }
-            let existing = c.call(
-                "hostinterface.get",
-                json!({"hostids": [h.id], "output": ["type", "main"]}),
-            )?;
-            let has_main = arr(&existing)
+            let existing = host_ifaces(c, &h.id)?;
+            let has_main = existing
                 .iter()
                 .any(|i| s(i, "type") == ty.to_string() && s(i, "main") == "1");
-            let mut p = json!({"hostid": h.id, "type": ty, "main": if opts.default || !has_main { 1 } else { 0 },
+            let main = opts.default || !has_main;
+            let mut p = json!({"hostid": h.id, "type": ty, "main": if main { 1 } else { 0 },
                                "ip": "", "dns": "", "port": default_port(ty)});
             address(opts, &mut p)?;
             if ty == 2 {
@@ -812,15 +820,40 @@ pub fn iface(c: &Client, cmd: &IfaceCommand, json: bool) -> Result<()> {
                 }
                 p["details"] = d;
             }
-            let r = c.call("hostinterface.create", p)?;
-            ok(&[(
-                "interfaceid",
+            let new_id = if host_update_ifaces(c)? {
+                if let Some(o) = p.as_object_mut() {
+                    o.remove("hostid");
+                }
+                // Keep every interface by id. Zabbix 8.0 refuses a new default added in the
+                // same call that demotes the old one, so add it as secondary, then swap.
+                let mut list: Vec<Value> = existing.iter().map(keep_iface).collect();
+                let swap = main && has_main;
+                if swap {
+                    p["main"] = json!(0);
+                }
+                list.push(p);
+                c.call("host.update", json!({"hostid": h.id, "interfaces": list}))?;
+                let before: Vec<String> = existing.iter().map(|i| s(i, "interfaceid")).collect();
+                let id = host_ifaces(c, &h.id)?
+                    .iter()
+                    .map(|i| s(i, "interfaceid"))
+                    .find(|i| !before.contains(i))
+                    .unwrap_or_else(|| "?".into());
+                if swap && id != "?" {
+                    let mut list = default_swap(&existing, ty, None);
+                    list.push(json!({"interfaceid": id, "main": 1}));
+                    c.call("host.update", json!({"hostid": h.id, "interfaces": list}))?;
+                }
+                id
+            } else {
+                let r = c.call("hostinterface.create", p)?;
                 field(&r, "interfaceids")
                     .first()
                     .and_then(Value::as_str)
                     .unwrap_or("?")
-                    .to_string(),
-            )]);
+                    .to_string()
+            };
+            ok(&[("interfaceid", new_id)]);
             Ok(())
         }
         IfaceCommand::Update { id, opts } => {
@@ -835,14 +868,98 @@ pub fn iface(c: &Client, cmd: &IfaceCommand, json: bool) -> Result<()> {
             if p.as_object().map(|o| o.len()).unwrap_or(0) == 1 {
                 return Err(Error::Config("nothing to change".into()));
             }
-            c.call("hostinterface.update", p)?;
+            if host_update_ifaces(c)? {
+                let (hostid, all) = iface_host(c, id)?;
+                let target = all.iter().find(|i| s(i, "interfaceid") == *id);
+                let ty: u8 = target
+                    .map(|i| s(i, "type"))
+                    .unwrap_or_default()
+                    .parse()
+                    .unwrap_or(0);
+                // Promoting without demoting leaves two defaults of one type in 8.0.
+                let demote = if opts.default {
+                    Some(id.as_str())
+                } else {
+                    None
+                };
+                let mut list: Vec<Value> = if opts.default {
+                    default_swap(&all, ty, demote)
+                } else {
+                    all.iter()
+                        .filter(|i| s(i, "interfaceid") != *id)
+                        .map(keep_iface)
+                        .collect()
+                };
+                list.push(p);
+                list.sort_by_key(|i| s(i, "interfaceid").parse::<u64>().unwrap_or(0));
+                c.call("host.update", json!({"hostid": hostid, "interfaces": list}))?;
+            } else {
+                c.call("hostinterface.update", p)?;
+            }
             ok(&[("interfaceid", id.clone())]);
             Ok(())
         }
         IfaceCommand::Delete { id } => {
-            c.call("hostinterface.delete", json!([id]))?;
+            if host_update_ifaces(c)? {
+                let (hostid, all) = iface_host(c, id)?;
+                let list: Vec<Value> = all
+                    .iter()
+                    .filter(|i| s(i, "interfaceid") != *id)
+                    .map(keep_iface)
+                    .collect();
+                c.call("host.update", json!({"hostid": hostid, "interfaces": list}))?;
+            } else {
+                c.call("hostinterface.delete", json!([id]))?;
+            }
             ok(&[("deleted", id.clone())]);
             Ok(())
         }
     }
+}
+
+/// Zabbix 8.0 removed hostinterface.create/update/delete: interfaces are then written with
+/// host.update, which replaces the whole list (an entry with only `interfaceid` is kept as is).
+fn host_update_ifaces(c: &Client) -> Result<bool> {
+    Ok(c.api_version()?.0 >= 8)
+}
+
+fn host_ifaces(c: &Client, hostid: &str) -> Result<Vec<Value>> {
+    let r = c.call(
+        "hostinterface.get",
+        json!({"hostids": [hostid], "output": ["interfaceid", "hostid", "type", "main"], "sortfield": "interfaceid"}),
+    )?;
+    Ok(arr(&r).to_vec())
+}
+
+/// Host of an interface, and all that host's interfaces.
+fn iface_host(c: &Client, id: &str) -> Result<(String, Vec<Value>)> {
+    let r = c.call(
+        "hostinterface.get",
+        json!({"interfaceids": [id], "output": ["interfaceid", "hostid"]}),
+    )?;
+    let hostid = arr(&r)
+        .iter()
+        .find(|i| s(i, "interfaceid") == id)
+        .map(|i| s(i, "hostid"))
+        .ok_or_else(|| Error::NotFound(format!("interface {id}")))?;
+    let all = host_ifaces(c, &hostid)?;
+    Ok((hostid, all))
+}
+
+fn keep_iface(i: &Value) -> Value {
+    json!({"interfaceid": s(i, "interfaceid")})
+}
+
+/// Every interface kept by id, the current default of type `ty` demoted; `skip` is left out.
+fn default_swap(all: &[Value], ty: u8, skip: Option<&str>) -> Vec<Value> {
+    all.iter()
+        .filter(|i| Some(s(i, "interfaceid").as_str()) != skip)
+        .map(|i| {
+            if s(i, "type") == ty.to_string() && s(i, "main") == "1" {
+                json!({"interfaceid": s(i, "interfaceid"), "main": 0})
+            } else {
+                keep_iface(i)
+            }
+        })
+        .collect()
 }

@@ -223,6 +223,23 @@ pub fn id_objs(key: &str, objs: &[Obj]) -> Value {
     Value::Array(objs.iter().map(|o| json!({ key: o.id })).collect())
 }
 
+/// Same change on many hosts. host.massupdate is gone in Zabbix 8.0; host.update with an
+/// array works on every supported version.
+pub fn hosts_update(c: &Client, hosts: &[Obj], extra: &Value) -> Result<()> {
+    let list: Vec<Value> = hosts
+        .iter()
+        .map(|h| {
+            let mut o = json!({"hostid": h.id});
+            if let (Some(om), Some(em)) = (o.as_object_mut(), extra.as_object()) {
+                om.extend(em.clone());
+            }
+            o
+        })
+        .collect();
+    c.call("host.update", Value::Array(list))?;
+    Ok(())
+}
+
 /// Secret input without putting the value on the command line:
 /// `-` reads one line from stdin, `env:NAME` reads a variable, anything else is literal.
 pub fn secret_value(v: &str) -> Result<String> {
@@ -286,6 +303,17 @@ pub fn ok(parts: &[(&str, String)]) {
         line.push_str(&crate::output::clean(v, 400));
     }
     println!("{line}");
+}
+
+/// Clap value parser built from a checking function, so that a bad value is a usage error
+/// (exit 2, before any API call) with the same message. The value stays a string.
+pub fn valid<T: 'static>(
+    f: fn(&str) -> Result<T>,
+) -> impl Fn(&str) -> std::result::Result<String, String> + Clone + Send + Sync + 'static {
+    move |v: &str| {
+        f(v).map(|_| v.to_string())
+            .map_err(|e| e.detail().to_string())
+    }
 }
 
 pub fn on_off(v: &str) -> Result<bool> {

@@ -1,8 +1,7 @@
 //! Proxies and proxy groups (Zabbix 7.0+ API).
 
 use super::{
-    arr, dry, id_objs, names_of, ok, resolve, resolve_list, resolve_one, s, split, Obj, PROXY,
-    PROXYGROUP,
+    arr, dry, names_of, ok, resolve, resolve_list, resolve_one, s, split, Obj, PROXY, PROXYGROUP,
 };
 use crate::client::{Client, Error, Result};
 use crate::output::{warn_truncated, Table};
@@ -243,10 +242,7 @@ pub fn run(c: &Client, cmd: &ProxyCommand, json: bool) -> Result<()> {
                 println!("{}", super::names(&hs));
                 return Ok(());
             }
-            c.call(
-                "host.massupdate",
-                json!({"hosts": id_objs("hostid", &hs), "monitored_by": 1, "proxyid": d_p.id}),
-            )?;
+            super::hosts_update(c, &hs, &json!({"monitored_by": 1, "proxyid": d_p.id}))?;
             ok(&[
                 ("moved", hs.len().to_string()),
                 ("from", s_p.name),
@@ -315,7 +311,11 @@ pub fn run(c: &Client, cmd: &ProxyCommand, json: bool) -> Result<()> {
             }
             for (i, p) in ps.iter().enumerate() {
                 if !moves[i].is_empty() {
-                    c.call("host.massupdate", json!({"hosts": id_objs("hostid", &moves[i]), "monitored_by": 1, "proxyid": p.id}))?;
+                    super::hosts_update(
+                        c,
+                        &moves[i],
+                        &json!({"monitored_by": 1, "proxyid": p.id}),
+                    )?;
                 }
             }
             t.print(json);

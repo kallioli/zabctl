@@ -95,7 +95,27 @@ enum Command {
     Call(monitor::CallArgs),
 }
 
+/// `zabctl ... | head` closes stdout early: stop quietly instead of panicking with code 101.
+fn quiet_broken_pipe() {
+    let default = std::panic::take_hook();
+    std::panic::set_hook(Box::new(move |info| {
+        let msg = info
+            .payload()
+            .downcast_ref::<String>()
+            .map(String::as_str)
+            .or_else(|| info.payload().downcast_ref::<&str>().copied())
+            .unwrap_or("");
+        // os error 32: EPIPE on Unix; 232: ERROR_NO_DATA ("pipe is being closed") on Windows.
+        let broken = msg.contains("os error 32)") || msg.contains("os error 232)");
+        if msg.contains("failed printing to stdout") && broken {
+            std::process::exit(0);
+        }
+        default(info);
+    }));
+}
+
 fn main() {
+    quiet_broken_pipe();
     let cli = Cli::parse();
     let json = cli.json;
     if let Command::Batch { file, keep_going } = &cli.command {

@@ -4,7 +4,7 @@ use super::{
     arr, ok, resolve, s, split_opt, Kind, HOST, HOSTGROUP, MEDIATYPE, TEMPLATE, TEMPLATEGROUP,
 };
 use crate::client::{Client, Error, Result};
-use crate::output::Table;
+use crate::output::{warn_truncated, Table};
 use clap::{Args, Subcommand};
 use serde_json::{json, Map, Value};
 use std::path::{Path, PathBuf};
@@ -37,13 +37,13 @@ const TYPES: [(&str, &str, &Kind); 7] = [
 pub struct ExportArgs {
     /// Object type(s), repeatable: host_groups, template_groups, hosts, templates, maps, images, media_types.
     /// Default: all of them.
-    #[arg(long = "type")]
+    #[arg(long = "type", value_parser = super::valid(export_type))]
     pub types: Vec<String>,
     /// Only these names, comma-separated (`*` allowed); requires exactly one --type.
     #[arg(long)]
     pub name: Option<String>,
     /// yaml, json or xml.
-    #[arg(long, default_value = "yaml")]
+    #[arg(long, default_value = "yaml", value_parser = ["yaml", "json", "xml"])]
     pub format: String,
     /// Output directory; one file per object, under one folder per type.
     #[arg(long, default_value = "zabbix_export")]
@@ -77,8 +77,11 @@ pub struct ImportArgs {
 
 #[derive(Subcommand)]
 pub enum MediaCommand {
-    /// List media types.
-    List,
+    /// List media types, sorted by name.
+    List {
+        #[arg(short = 'n', long, default_value_t = 100)]
+        limit: usize,
+    },
 }
 
 fn safe_name(n: &str) -> String {
@@ -122,6 +125,14 @@ fn collect(p: &Path, out: &mut Vec<PathBuf>) -> Result<()> {
     Ok(())
 }
 
+/// Index in TYPES of an export type name (`host_groups`, `hostgroups`, `host-groups`).
+fn export_type(t: &str) -> Result<usize> {
+    TYPES
+        .iter()
+        .position(|(n, _, _)| *n == t || n.replace('_', "") == t.replace(['_', '-'], ""))
+        .ok_or_else(|| Error::Config(format!("unknown --type '{t}'")))
+}
+
 pub fn export(c: &Client, a: &ExportArgs) -> Result<()> {
     let ext = match a.format.as_str() {
         "yaml" | "json" | "xml" => a.format.as_str(),
@@ -132,12 +143,7 @@ pub fn export(c: &Client, a: &ExportArgs) -> Result<()> {
     } else {
         a.types
             .iter()
-            .map(|t| {
-                TYPES
-                    .iter()
-                    .find(|(n, _, _)| n == t || n.replace('_', "") == t.replace(['_', '-'], ""))
-                    .ok_or_else(|| Error::Config(format!("unknown --type '{t}'")))
-            })
+            .map(|t| export_type(t).map(|i| &TYPES[i]))
             .collect::<Result<_>>()?
     };
     if a.name.is_some() && wanted.len() != 1 {
@@ -326,21 +332,28 @@ pub fn import(c: &Client, a: &ImportArgs) -> Result<()> {
 
 pub fn media(c: &Client, cmd: &MediaCommand, json: bool) -> Result<()> {
     match cmd {
-        MediaCommand::List => {
+        MediaCommand::List { limit } => {
+            // Zabbix 8.0 only accepts sortfield "mediatypeid", so fetch everything (media
+            // types are few) and sort by name here; limiting server side would cut the
+            // wrong rows.
             let r = c.call(
                 "mediatype.get",
-                json!({"output": ["mediatypeid", "name", "type", "status"], "sortfield": "name"}),
+                json!({"output": ["mediatypeid", "name", "type", "status"]}),
             )?;
+            let mut list: Vec<&Value> = arr(&r).iter().collect();
+            list.sort_by_cached_key(|m| (s(m, "name").to_lowercase(), s(m, "mediatypeid")));
+            let total = list.len();
             let mut t = Table::new(&["id", "name", "type", "status"]);
-            for m in arr(&r) {
+            for m in list.into_iter().take(*limit) {
                 let ty = match s(m, "type").as_str() {
-                    "0" => "email",
-                    "1" => "script",
-                    "2" => "sms",
-                    "4" => "webhook",
-                    o => o,
-                }
-                .to_string();
+                    "0" => "email".to_string(),
+                    "1" => "script".to_string(),
+                    "2" => "sms".to_string(),
+                    "4" => "webhook".to_string(),
+                    // Zabbix 8.0+
+                    "5" => "push".to_string(),
+                    o => format!("type {o}"),
+                };
                 t.push(vec![
                     s(m, "mediatypeid"),
                     s(m, "name"),
@@ -354,6 +367,7 @@ pub fn media(c: &Client, cmd: &MediaCommand, json: bool) -> Result<()> {
                 ]);
             }
             t.print(json);
+            warn_truncated(total.min(*limit), if total > *limit { *limit } else { 0 });
             Ok(())
         }
     }
