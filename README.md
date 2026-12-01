@@ -30,7 +30,7 @@ last	0.35
 
 It covers every command of [zabbix-cli](https://github.com/unioslo/zabbix-cli) 3.7.1, see
 [PARITY.md](PARITY.md). Targets Zabbix 6.4 and later (proxy commands need 7.0+); developed
-against 7.4.
+against 7.4 and tested against 8.0.
 
 ## Install
 
